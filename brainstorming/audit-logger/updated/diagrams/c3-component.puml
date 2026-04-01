@@ -1,0 +1,56 @@
+@startuml C3-Component
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Component.puml
+
+LAYOUT_WITH_LEGEND()
+
+title C3 - Component Diagram: GraphQL Gateway - Audit Trail Components
+
+' External
+Person(endUser, "End User", "Web / Mobile")
+System_Ext(kinesis, "Amazon Kinesis Data Streams", "Audit event ingestion")
+System_Ext(sctt, "Identity Provider (SCTT)", "Issues JWT tokens")
+
+' GraphQL Gateway container boundary
+Container_Boundary(gateway, "GraphQL Gateway - ECS Fargate (Java 21 / Spring Boot 4)") {
+
+    Component(springBoot, "Spring Boot Application", "org.example.AuditApplication", "Bootstrap. Initialises Spring context, registers all beans and interceptors.")
+    Component(graphqlEngine, "Spring GraphQL Engine", "spring-graphql 2.x", "Parses GraphQL document, resolves operation name, dispatches to controller handlers.")
+    Component(auditInterceptor, "GraphQL Audit Interceptor", "GraphQlAuditInterceptor implements WebGraphQlInterceptor", "Entry point for every request. Orchestrates JWT extraction, PII masking, and async dispatch.\nUses graphql-java Parser for correct operation type resolution.\nDefaults null operationName to 'anonymous'.")
+    Component(jwtExtractor, "JWT Permission Extractor", "JwtPermissionExtractor @Component / JJWT 0.12", "Verifies HMAC-SHA256 signature. Extracts: sub, uid, sid, permissions[], mfa boolean.")
+    Component(piiMasking, "PII Masking Service", "PiiMaskingService @Component", "Scans GraphQL variables map recursively. Replaces PII field values with [REDACTED] marker in-process. Deep/nested masking supported.")
+    Component(auditEvent, "Audit Event", "AuditEvent (Java record)", "Immutable value object: eventId, timestamp, userId, sessionId, ipAddress, deviceId, operationType, operationName, maskedArgs, permissions, mfaVerified.")
+
+    Component(circuitBreaker, "Circuit Breaker", "Resilience4j CircuitBreaker", "Wraps Kinesis PutRecords calls. Opens on sustained failures to prevent thread exhaustion and allow fast-fail. Zero-loss mode alternative to offer() drop policy.")
+
+    Component(dispatcher, "Audit Event Dispatcher", "AuditEventDispatcher @Component", "Bounded ArrayBlockingQueue (100k). Virtual-thread drain worker. Non-blocking offer() on hot path.\n@PreDestroy shutdown hook drains queue on SIGTERM.")
+
+    Component(metrics, "Metrics & Health", "Micrometer / Spring Actuator", "Exposes droppedCount and queueSize as gauges via /actuator/metrics.\nAllows SRE dashboards and alerts on audit event loss.")
+
+    Component(portfolioCtrl, "Portfolio Controller", "PortfolioController @Controller", "Handles loadPortfolio query and placeOrder mutation.")
+    Component(personalDataCtrl, "Personal Data Controller", "PersonalDataController @Controller", "Handles readPersonalData query. Returns PII masked by interceptor before audit dispatch.")
+}
+
+' Relationships
+Rel(endUser, graphqlEngine, "HTTP POST /graphql", "HTTPS + Bearer JWT")
+Rel(graphqlEngine, auditInterceptor, "intercept(request, chain)", "Spring interceptor chain")
+
+Rel(auditInterceptor, jwtExtractor, "extract(Authorization header)", "sync, in-process")
+Rel(auditInterceptor, piiMasking, "mask(variables)", "sync, in-process")
+Rel(auditInterceptor, auditEvent, "build()", "Builder pattern")
+Rel(auditInterceptor, dispatcher, "dispatch(auditEvent)", "non-blocking offer()")
+
+Rel(jwtExtractor, sctt, "Verifies token signature", "Local HMAC-SHA256 - no network call")
+
+Rel(dispatcher, circuitBreaker, "Wraps PutRecords call", "Resilience4j")
+Rel(circuitBreaker, kinesis, "PutRecords", "AWS SDK v2 async via virtual thread")
+
+Rel(dispatcher, metrics, "Records droppedCount, queueSize", "Micrometer gauge")
+
+Rel(auditInterceptor, graphqlEngine, "chain.next(request)", "Continues execution")
+Rel(graphqlEngine, portfolioCtrl, "loadPortfolio / placeOrder", "Spring handler mapping")
+Rel(graphqlEngine, personalDataCtrl, "readPersonalData", "Spring handler mapping")
+
+Rel(springBoot, auditInterceptor, "Registers", "@Component auto-config")
+Rel(springBoot, dispatcher, "Registers", "@Component auto-config")
+
+@enduml

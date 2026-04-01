@@ -1,0 +1,148 @@
+@startuml Sequence-Audit-Flow
+title Audit Trail — Request Execution Flow\n(GraphQL Gateway, per-request hot path)
+
+skinparam sequenceMessageAlign center
+skinparam responseMessageBelowArrow true
+skinparam ParticipantPadding 20
+skinparam BoxPadding 10
+
+actor       "End User"               as user
+participant "API Gateway\n(AWS ALB)"  as alb
+
+note over alb
+  AWS ALB / API Gateway
+  pre-validates the JWT signature
+  before forwarding the request.
+  The interceptor re-verifies for
+  defence-in-depth only.
+end note
+
+box "ECS Fargate — GraphQL Gateway JVM" #LightBlue
+    participant "Spring GraphQL\nEngine"         as engine
+    participant "GraphQL Audit\nInterceptor"     as interceptor
+    participant "JWT Permission\nExtractor"      as jwt
+    participant "PII Masking\nService"           as pii
+    participant "Audit Event\nDispatcher\n(queue)" as queue
+    participant "Portfolio /\nPersonalData\nController" as ctrl
+end box
+
+participant "Amazon Kinesis\nData Streams"   as kinesis
+participant "Kinesis Data\nFirehose"         as firehose
+participant "Amazon S3\n(Audit Archive)"     as s3
+participant "AWS Lambda\nIndexer"            as lambda
+participant "Amazon\nOpenSearch"             as opensearch
+participant "Amazon\nEventBridge"            as eventbridge
+participant "PagerDuty /\nSlack"             as pagerduty
+
+== Request Phase (hot path — target < 5ms total) ==
+
+user       ->  alb          : POST /graphql\nAuthorization: Bearer <JWT>\nX-Device-Id: <id>\nX-Forwarded-For: <ip>
+alb        ->  engine       : Forward request (JWT pre-validated)
+
+engine     ->  interceptor  : intercept(WebGraphQlRequest, chain)
+activate interceptor
+
+interceptor -> jwt          : extract(Authorization header)
+activate jwt
+note right of jwt
+  Defence-in-depth re-verify.
+  Extracts: sub, uid, sid,
+  permissions[], mfa.
+  No network call — O(1).
+end note
+jwt        --> interceptor  : Optional<JwtAuditContext>
+deactivate jwt
+
+interceptor -> pii          : mask(variables)
+activate pii
+note right of pii
+  Recursive deep masking.
+  Replaces PII field values
+  with [REDACTED] in-process.
+  Raw PII never leaves JVM.
+end note
+pii        --> interceptor  : Map<String,Object> maskedArgs
+deactivate pii
+
+interceptor -> interceptor  : build AuditEvent\n(eventId, timestamp, userId,\nip, device, opType, opName,\nmaskedArgs, permissions, mfa)\nnote: opType resolved via graphql-java Parser\nnote: null opName defaults to "anonymous"
+
+interceptor -> queue        : offer(auditEvent)  ← non-blocking
+activate queue
+note right of queue
+  ArrayBlockingQueue(100k).
+  Returns immediately.
+  Hot path is never blocked.
+end note
+
+alt Queue full (back-pressure exceeded)
+    queue   --> interceptor : false (queue full)
+    interceptor -> interceptor : droppedCount++ + log.warn
+    note right of interceptor
+      Event dropped.
+      droppedCount metric
+      incremented for SRE alert.
+    end note
+else Queue has capacity
+    queue   --> interceptor : true (enqueued)
+end
+deactivate queue
+
+interceptor -> engine       : chain.next(request)
+deactivate interceptor
+
+note over interceptor
+  If JWT is missing/invalid:
+  userId="anonymous", mfa=false,
+  permissions=[] — partial event
+  is still emitted (no exception thrown).
+end note
+
+engine     ->  ctrl         : resolve operation\n(loadPortfolio / placeOrder\n/ readPersonalData)
+ctrl       --> engine       : GraphQL response payload
+engine     --> alb          : HTTP 200 + JSON
+alb        --> user         : Response
+
+== Async Dispatch Phase (off the hot path) ==
+
+queue      ->  kinesis      : PutRecords(batch)\nvia virtual-thread drain worker
+note right of kinesis
+  At-least-once delivery.
+  Replicated across 3 AZs.
+  Ordered within shard.
+end note
+
+alt Kinesis PutRecords fails (retries exhausted)
+    kinesis --> queue       : Error response
+    queue   -> queue        : Spill to Chronicle Queue (disk)\nor write to dead-letter S3
+    note right of queue
+      Events preserved for replay
+      once Kinesis recovers.
+    end note
+end
+
+== Real-time Processing Phase ==
+
+kinesis    ->  lambda       : Trigger (batch of records)
+lambda     ->  opensearch   : Index AuditEvent documents
+
+kinesis    ->  firehose     : Stream delivery (Kinesis consumer)
+firehose   ->  s3           : Parquet files (partitioned by day)\nObject Lock WORM + KMS CMK
+note right of s3
+  Long-term immutable archive.
+  7-year compliance retention.
+  IAM deny prevents deletion.
+end note
+
+kinesis    ->  eventbridge  : Forward event stream
+eventbridge -> eventbridge  : Evaluate SOC detection rules\n(e.g. placeOrder AND mfa=false\nAND NOT FINANCE_ADMIN)
+
+alt Rule matched — suspicious event
+    eventbridge -> pagerduty : SNS alert → webhook
+    note right of pagerduty
+      SOC Analyst receives
+      alert within < 5s of
+      the original request.
+    end note
+end
+
+@enduml

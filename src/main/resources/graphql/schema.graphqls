@@ -1,0 +1,82 @@
+schema {
+    query: Query
+    mutation: Mutation
+}
+
+type Query {
+    "Load a portfolio by its identifier."
+    loadPortfolio(portfolioId: String!): Portfolio
+
+    "Read personal data by person identifier."
+    readPersonalData(personId: String!): PersonalData
+}
+
+type Mutation {
+    "Place an order in a portfolio."
+    placeOrder(portfolioId: String!, input: PlaceOrderInput!): PlaceOrderResult!
+}
+
+type Portfolio {
+    id: String!
+    name: String
+    baseCurrency: String!
+    positions: [Position!]!
+    totalValue: Money
+}
+
+type Position {
+    isin: String!
+    name: String
+    numberOfShares: Float!
+    marketValue: Money
+}
+
+type PersonalData {
+    id: String!
+    firstName: String
+    lastName: String
+    email: String
+    dateOfBirth: String
+    address: Address
+}
+
+type Address {
+    street: String
+    city: String
+    postalCode: String
+    country: String
+}
+
+type Money {
+    amount: Float!
+    currency: String!
+}
+
+input PlaceOrderInput {
+    isin: String!
+    side: OrderSide!
+    numberOfShares: Float!
+}
+
+enum OrderSide {
+    BUY
+    SELL
+}
+
+type PlaceOrderResult {
+    orderId: String!
+    status: OrderStatus!
+    portfolioId: String!
+    requested: PlaceOrderDetails!
+}
+
+type PlaceOrderDetails {
+    isin: String!
+    side: OrderSide!
+    numberOfShares: Float!
+}
+
+enum OrderStatus {
+    ACCEPTED
+    REJECTED
+}

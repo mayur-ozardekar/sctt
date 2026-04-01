@@ -1,0 +1,151 @@
+@startuml C4-Code
+
+skinparam classAttributeIconSize 0
+skinparam classFontSize 12
+skinparam packageStyle rectangle
+skinparam linetype ortho
+
+title C4 - Code Diagram: GraphQL Audit Interceptor - Class Structure
+
+package "org.example.scp.audit" {
+
+    interface "WebGraphQlInterceptor" as WGI <<Spring Interface>> {
+        +intercept(request: WebGraphQlRequest, chain: Chain): Mono<WebGraphQlResponse>
+    }
+
+    class "GraphQlAuditInterceptor" as Interceptor <<@Component>> {
+        - jwtExtractor: JwtPermissionExtractor
+        - piiMasking: PiiMaskingService
+        - dispatcher: AuditEventDispatcher
+        --
+        +intercept(request, chain): Mono<WebGraphQlResponse>
+        -buildEvent(request): AuditEvent
+        -resolveIp(headers): String
+        -resolveOperationType(document: String): String
+    }
+
+    class "JwtPermissionExtractor" as JwtEx <<@Component>> {
+        - signingKey: SecretKey
+        --
+        +extract(authorizationHeader: String): Optional<JwtAuditContext>
+    }
+
+    class "JwtAuditContext" as JwtCtx <<record>> {
+        +subject: String
+        +userId: String
+        +sessionId: String
+        +permissions: List<String>
+        +mfaVerified: boolean
+    }
+
+    class "PiiMaskingService" as PiiSvc <<@Component>> {
+        - PII_FIELDS: Set<String>
+        - REDACTED: String = "[REDACTED]"
+        --
+        +mask(arguments: Map<String,Object>): Map<String,Object>
+        -maskRecursive(map: Map<String,Object>): Map<String,Object>
+        -isPii(key: String): boolean
+    }
+
+    class "AuditEvent" as Event <<record>> {
+        +eventId: String
+        +timestamp: Instant
+        +userId: String
+        +sessionId: String
+        +ipAddress: String
+        +deviceId: String
+        +operationType: String
+        +operationName: String
+        +arguments: Map<String,Object>
+        +permissions: List<String>
+        +mfaVerified: boolean
+        +jwtSubject: String
+        --
+        +{static} builder(): Builder
+    }
+
+    class "AuditEvent.Builder" as Builder <<inner class>> {
+        +eventId(v: String): Builder
+        +timestamp(v: Instant): Builder
+        +userId(v: String): Builder
+        +sessionId(v: String): Builder
+        +ipAddress(v: String): Builder
+        +deviceId(v: String): Builder
+        +operationType(v: String): Builder
+        +operationName(v: String): Builder
+        +arguments(v: Map): Builder
+        +permissions(v: List): Builder
+        +mfaVerified(v: boolean): Builder
+        +jwtSubject(v: String): Builder
+        --
+        +build(): AuditEvent
+    }
+
+    class "AuditEventDispatcher" as Dispatcher <<@Component>> {
+        - queue: ArrayBlockingQueue<AuditEvent>
+        - mapper: ObjectMapper
+        - droppedCount: AtomicLong
+        - dispatchedCount: AtomicLong
+        - worker: ExecutorService
+        --
+        +dispatch(event: AuditEvent): void
+        +getDroppedCount(): long
+        +getDispatchedCount(): long
+        +getQueueSize(): int
+        +shutdown(): void
+        -drainLoop(): void
+        -writeToSink(event: AuditEvent): void
+    }
+}
+
+package "org.example.scp.graphql" {
+
+    class "PortfolioController" as PortfolioCtrl <<@Controller>> {
+        +loadPortfolio(portfolioId: String): Portfolio
+        +placeOrder(portfolioId: String, input: PlaceOrderInput): PlaceOrderResult
+    }
+
+    class "PersonalDataController" as PersonalCtrl <<@Controller>> {
+        +readPersonalData(personId: String): PersonalData
+    }
+}
+
+package "java.util.concurrent" #LightGray {
+    class "ArrayBlockingQueue<E>" as ABQ {
+        +offer(e: E): boolean
+        +take(): E
+    }
+}
+
+package "io.jsonwebtoken" #LightGray {
+    class "Jwts (JJWT)" as JJWT {
+        +{static} parser(): JwtParserBuilder
+    }
+}
+
+package "graphql.parser" #LightGray {
+    class "Parser (graphql-java)" as GQLParser {
+        +{static} parse(document: String): Document
+    }
+}
+
+' Inheritance / Implementation
+Interceptor ..|> WGI : implements
+
+' Composition
+Interceptor "1" *--> "1" JwtEx     : uses
+Interceptor "1" *--> "1" PiiSvc    : uses
+Interceptor "1" *--> "1" Dispatcher: uses
+Interceptor ..>          Event     : creates via Builder
+Interceptor ..>          GQLParser : resolves operation type
+
+' Associations
+JwtEx      ..>  JwtCtx   : returns Optional<>
+JwtEx      ..>  JJWT     : parses token with
+Event      *-->  Builder  : created by
+Dispatcher "1" *--> "1" ABQ : backed by
+
+' GraphQL engine calls interceptor
+WGI <.. "Spring GraphQL Engine" : invokes per request
+
+@enduml

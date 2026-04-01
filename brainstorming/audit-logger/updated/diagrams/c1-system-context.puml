@@ -1,0 +1,43 @@
+@startuml C1-System-Context
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Context.puml
+
+LAYOUT_WITH_LEGEND()
+
+title C1 — System Context: Centralised Audit Trail System
+
+' ── Actors / People ──────────────────────────────────────────
+Person(endUser,        "End User",             "Customer using web or mobile app\nto trade, read portfolio, or manage account.")
+Person(socAnalyst,     "SOC Analyst",          "Security Operations Centre engineer.\nMonitors alerts, investigates incidents,\nwrites detection rules.")
+Person(complianceOfficer, "Compliance Officer","Reviews immutable audit logs\nfor regulatory and forensic purposes.")
+Person(platformEngineer,  "Engineer / SCTT", "Owns and operates the Audit Trail system.\nDefines schema, manages infra, on-call.")
+
+' ── Systems ───────────────────────────────────────────────────
+System_Boundary(gatewayBoundary, "GraphQL Gateway (ECS Fargate)") {
+    System(graphqlGateway, "GraphQL Engine",     "Central entry-point (Node.js/TypeScript).\nRoutes requests to downstream microservices.")
+    System(auditInterceptorNode, "Audit Trail Interceptor", "In-process WebGraphQlInterceptor.\nCaptures every request; enriches with\npermissions & metadata; dispatches async.")
+}
+
+System(auditSystem,    "Audit Trail System",   "Receives AuditEvents from the interceptor.\nStores immutably. Enables real-time SOC alerting\nand forensic querying.")
+
+System_Ext(identityProvider, "Identity Provider (IdP)", "Issues JWT access tokens containing\nuser identity, session ID, permissions,\nand MFA verification status.")
+System_Ext(identityProvider, "Identity Provider (IdP)", "Issues JWT access tokens containing\nuser identity, session ID, permissions,\nand MFA verification status.")
+
+System_Ext(microservices,  "Downstream Microservices", "Java/Kotlin Spring Boot services.\nHandle business logic: portfolio,\norders, personal data, etc.")
+
+System_Ext(socPlatform,    "SOC Platform",     "PagerDuty / Slack. Receives real-time\nalerts from the Audit Trail for\nsuspicious activity.")
+
+System_Ext(compliancePortal, "Compliance Portal", "Internal tool used by Compliance Officers\nto run forensic queries over historical\naudit logs via Athena.")
+
+' ── Relationships ─────────────────────────────────────────────
+Rel(endUser,              graphqlGateway,        "Sends GraphQL queries & mutations", "HTTPS / JWT Bearer")
+Rel(graphqlGateway,       auditInterceptorNode,  "Intercepts every inbound request",  "In-process call")
+Rel(auditInterceptorNode, auditSystem,           "Emits AuditEvent per request",      "Async / Kinesis")
+Rel(graphqlGateway,       microservices,         "Delegates resolver execution",       "REST / HTTP")
+Rel(identityProvider,     endUser,               "Issues JWT token at login",          "OAuth 2.0 / OIDC")
+Rel(auditSystem,          socPlatform,           "Sends real-time security alerts",    "SNS → PagerDuty/Slack")
+Rel(socAnalyst,           socPlatform,           "Monitors dashboards & alerts",       "Web UI")
+Rel(complianceOfficer,    compliancePortal,      "Runs forensic queries",              "Web UI / Athena SQL")
+Rel(auditSystem,          compliancePortal,      "Serves historical audit logs",       "S3 / Athena")
+Rel(platformEngineer,     auditSystem,           "Operates and maintains",             "AWS Console / IaC")
+
+@enduml

@@ -1,0 +1,77 @@
+@startuml C2-Container
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+
+title C2 - Container Diagram: Audit Trail System
+
+' Actors
+Person(endUser, "End User", "Web / Mobile client")
+Person(socAnalyst, "SOC Analyst", "Security Operations Centre")
+Person(complianceOfficer, "Compliance Officer", "Forensic queries")
+
+' External system
+System_Ext(graphqlGateway, "GraphQL Gateway", "Node.js/TypeScript on ECS Fargate. Frontend entry-point.")
+
+' Audit Trail System boundary
+System_Boundary(auditBoundary, "Audit Trail System (AWS)") {
+
+    Container(interceptor, "GraphQL Audit Interceptor", "Java 21 / Spring Boot 4 - WebGraphQlInterceptor", "Runs in-process. Extracts JWT claims, masks PII, enqueues AuditEvent async.")
+    Container(jwtExtractor, "JWT Permission Extractor", "Java / JJWT 0.12", "Parses Bearer token. Extracts uid, sid, permissions[], mfa. O(1), no network call.")
+    Container(piiMasker, "PII Masking Service", "Java", "Redacts PII field names (firstName, email, dateOfBirth) before event leaves the process. Recursive deep masking.")
+    Container(dispatchQueue, "Async Dispatch Queue", "Java ArrayBlockingQueue + Virtual Thread (Loom)", "Bounded queue (100k). Decouples hot path from I/O. Drain worker forwards to Kinesis. Graceful @PreDestroy shutdown hook.")
+
+    Container(chronicleQueue, "Disk Spill Buffer (Chronicle Queue)", "Chronicle Queue / off-heap", "Local disk spill for in-flight events during prolonged Kinesis outages. Acts as DLQ before dead-letter S3.")
+
+    ContainerDb(kinesis, "Amazon Kinesis Data Streams", "AWS Managed", "Durable ordered event stream. At-least-once delivery across 3 AZs. Scales via shard splits.")
+    Container(firehose, "Amazon Kinesis Data Firehose", "AWS Managed", "Buffers and delivers audit events to S3 in Parquet format, partitioned by date.")
+
+    ContainerDb(s3, "Amazon S3 (Audit Archive)", "AWS S3 + Object Lock WORM + KMS CMK", "Immutable long-term storage. Compliance mode, 7-year retention. Parquet files partitioned by day.\nKMS CMK signing on all records. IAM deny policy blocks s3:DeleteObject for all non-break-glass roles.")
+
+    ContainerDb(s3Dlq, "Amazon S3 (Dead-Letter)", "AWS S3", "Receives events that fail Kinesis PUTs after all retries. Allows replay once Kinesis recovers.")
+
+    Container(glueAthena, "AWS Glue + Athena", "AWS Managed", "Catalogues Parquet schema. Allows ad-hoc SQL forensic queries against S3 audit archive.")
+    Container(lambdaIndexer, "AWS Lambda (Indexer)", "AWS Lambda / Java or Node", "Real-time Kinesis consumer. Indexes structured AuditEvents into OpenSearch.")
+    ContainerDb(openSearch, "Amazon OpenSearch Service", "AWS Managed / OpenSearch 2.x", "Full-text search and aggregation over recent audit events. SOC dashboards live here.")
+    Container(eventBridge, "Amazon EventBridge", "AWS Managed", "Rule-based event routing. Matches AuditEvents against SOC detection rules.")
+    Container(sns, "Amazon SNS", "AWS Managed", "Fan-out alert delivery to PagerDuty, Slack, and email.")
+
+    Container(cloudTrail, "AWS CloudTrail", "AWS Managed", "Monitors all S3/Kinesis control-plane API calls for the audit bucket. Detects unauthorized deletion or retention tampering attempts.")
+}
+
+' External SOC / Compliance
+System_Ext(pagerduty, "PagerDuty / Slack", "SOC alerting platform")
+System_Ext(compliancePortal, "Compliance Portal", "Athena-backed query UI")
+
+' Relationships
+Rel(endUser, graphqlGateway, "GraphQL request", "HTTPS / JWT")
+Rel(graphqlGateway, interceptor, "Every inbound request", "In-process call")
+
+Rel(interceptor, jwtExtractor, "Parse Bearer token", "In-process")
+Rel(interceptor, piiMasker, "Mask variables map", "In-process")
+Rel(interceptor, dispatchQueue, "offer(AuditEvent)", "Non-blocking")
+
+Rel(dispatchQueue, kinesis, "PutRecords (batch)", "AWS SDK v2 async")
+Rel(dispatchQueue, chronicleQueue, "Spill to disk on prolonged Kinesis failure", "Off-heap write")
+Rel(chronicleQueue, kinesis, "Replay events once Kinesis recovers", "AWS SDK v2 async")
+Rel(kinesis, s3Dlq, "Dead-letter on exhausted retries", "SDK retry → S3 PUT")
+
+Rel(kinesis, firehose, "Stream delivery", "Kinesis consumer")
+Rel(firehose, s3, "Parquet files", "S3 PUT")
+Rel(s3, glueAthena, "Schema catalogue", "Glue Crawler")
+Rel(glueAthena, compliancePortal, "SQL query results", "JDBC / Athena API")
+
+Rel(kinesis, lambdaIndexer, "Event trigger", "Kinesis trigger")
+Rel(lambdaIndexer, openSearch, "Index AuditEvent", "OpenSearch REST")
+Rel(openSearch, socAnalyst, "Dashboards and search", "HTTPS / Kibana UI")
+
+Rel(kinesis, eventBridge, "Forward events", "EventBridge Pipe")
+Rel(eventBridge, sns, "Rule match - publish", "SNS publish")
+Rel(sns, pagerduty, "Alert notification", "HTTPS webhook")
+Rel(socAnalyst, pagerduty, "Responds to alerts", "Web / Mobile")
+Rel(complianceOfficer, compliancePortal, "Forensic queries", "Web UI")
+
+Rel(cloudTrail, s3, "Monitors control-plane API calls", "CloudTrail event log")
+Rel(cloudTrail, kinesis, "Monitors stream API calls", "CloudTrail event log")
+
+@enduml
